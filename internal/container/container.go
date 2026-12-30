@@ -1073,7 +1073,14 @@ func initDatabase(cfg *config.Config) (*gorm.DB, error) {
 			os.Getenv("DB_NAME"),
 			sslMode,
 		)
-		db, err = gorm.Open(postgres.Open(gormDSN), gormCfg)
+		if os.Getenv("WEKNORA_OPENGAUSS") == "true" {
+			if os.Getenv("AUTO_MIGRATE") != "false" {
+				return nil, fmt.Errorf("apply migrations/opengauss.sql on an empty database and set AUTO_MIGRATE=false")
+			}
+			db, err = gorm.Open(postgres.New(postgres.Config{DriverName: "opengauss", DSN: gormDSN}), gormCfg)
+		} else {
+			db, err = gorm.Open(postgres.Open(gormDSN), gormCfg)
+		}
 		if err != nil {
 			if db != nil {
 				_ = database.CloseDB(db)
