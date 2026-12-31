@@ -121,6 +121,9 @@ func (r *temporaryDocumentRepository) expiredQuery(ctx context.Context, before t
 	// PostgreSQL uses the partial GIN attachments index for this containment
 	// predicate; its live-user predicate must match the index predicate.
 	containsAttachment := "m.attachments @> jsonb_build_array(jsonb_build_object('id', temporary_documents.id))"
+	if dialect.IsOpenGauss(r.db) {
+		containsAttachment = "m.attachments @> json_build_array(json_build_object('id', temporary_documents.id))::jsonb"
+	}
 	referenced := r.db.Table("messages m").Select("1").
 		Joins("JOIN sessions s ON s.id = m.session_id").
 		Where("m.role = 'user'").

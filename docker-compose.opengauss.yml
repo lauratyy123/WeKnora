@@ -1,0 +1,18 @@
+# Docker Compose 2.24.4+. The database runs outside this Compose project.
+services:
+  app:
+    image: weknora-app:opengauss-local
+    environment:
+      DB_DRIVER: postgres
+      WEKNORA_OPENGAUSS: "true"
+      WEKNORA_OPENGAUSS_AUTO_HNSW: ${WEKNORA_OPENGAUSS_AUTO_HNSW:-true}
+      DB_HOST: ${DB_HOST:?Set DB_HOST to the external openGauss host}
+      DB_PORT: ${DB_PORT:?Set DB_PORT to the openGauss port}
+      RETRIEVE_DRIVER: postgres
+    depends_on: !override
+      redis:
+        condition: service_started
+      docreader:
+        condition: service_healthy
+  postgres:
+    profiles: ["bundled-postgres"]

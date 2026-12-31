@@ -1,7 +1,19 @@
 // Package dialect provides lightweight GORM SQL dialect detection helpers.
 package dialect
 
-import "gorm.io/gorm"
+import (
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
+)
+
+// IsOpenGauss distinguishes the openGauss driver from other PostgreSQL connections.
+func IsOpenGauss(db *gorm.DB) bool {
+	if !IsPostgres(db) {
+		return false
+	}
+	d, ok := db.Dialector.(*postgres.Dialector)
+	return ok && d.DriverName == "opengauss"
+}
 
 const (
 	// Postgres is the GORM dialector name for PostgreSQL.

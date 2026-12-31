@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 
 	"github.com/Tencent/WeKnora/internal/common"
+	"github.com/Tencent/WeKnora/internal/database/dialect"
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
@@ -19,6 +21,7 @@ import (
 
 // pgRepository implements PostgreSQL-based retrieval operations
 type pgRepository struct {
+	openGauss            bool
 	db                   *gorm.DB // Database connection
 	keywordScoreMu       sync.Mutex
 	keywordScoreFunction string
@@ -26,10 +29,10 @@ type pgRepository struct {
 	// autoIndex is whether ensureHNSWIndex may build indexes at all
 	// (AUTO_MIGRATE != false).
 	autoIndex bool
-	// hnswSeen holds every embedding dimension ensureHNSWIndex has already
-	// scheduled in this process, so the catalog is consulted once per
-	// dimension (int -> struct{}).
-	hnswSeen sync.Map
+	// Deduplicate per dimension (int -> struct{}). openGauss retries on use
+	// after a cooldown when the build cannot obtain a lock or fails.
+	hnswSeen  sync.Map
+	ogBuildMu sync.Mutex
 	// buildHNSWIndex is the work ensureHNSWIndex runs in the background;
 	// tests swap it for a recorder.
 	buildHNSWIndex func(dimension int)
@@ -44,7 +47,15 @@ const liveChunkPredicate = `EXISTS (SELECT 1 FROM chunks live
 func NewPostgresRetrieveEngineRepository(db *gorm.DB) interfaces.RetrieveEngineRepository {
 	logger.GetLogger(context.Background()).Info("[Postgres] Initializing PostgreSQL retriever engine repository")
 	repo := &pgRepository{db: db, autoIndex: autoHNSWIndexEnabled()}
-	repo.buildHNSWIndex = repo.buildHNSWIndexInBackground
+	if dialect.IsOpenGauss(db) {
+		repo.openGauss = true
+		// Never run a background DDL operation on a caller-owned transaction.
+		_, inTx := db.Statement.ConnPool.(gorm.TxCommitter)
+		repo.autoIndex = repo.autoIndex && !inTx && os.Getenv("WEKNORA_OPENGAUSS_AUTO_HNSW") != "false"
+		repo.buildHNSWIndex = repo.buildOpenGaussHNSW
+	} else {
+		repo.buildHNSWIndex = repo.buildHNSWIndexInBackground
+	}
 	return repo
 }
 
@@ -145,7 +156,7 @@ var upsertBySource = clause.OnConflict{
 func (g *pgRepository) Save(ctx context.Context, indexInfo *types.IndexInfo, additionalParams map[string]any) error {
 	logger.GetLogger(ctx).Debugf("[Postgres] Saving index for source ID: %s", indexInfo.SourceID)
 	embeddingDB := toDBVectorEmbedding(indexInfo, additionalParams)
-	err := g.db.WithContext(ctx).Clauses(upsertBySource).Create(embeddingDB).Error
+	err := g.writeRows(ctx, []*pgVector{embeddingDB}, upsertBySource)
 	if err != nil {
 		logger.GetLogger(ctx).Errorf("[Postgres] Failed to save index: %v", err)
 		return err
@@ -178,7 +189,7 @@ func (g *pgRepository) BatchSave(
 		positions[key] = len(indexInfoDBList)
 		indexInfoDBList = append(indexInfoDBList, row)
 	}
-	err := g.db.WithContext(ctx).Clauses(upsertBySource).Create(indexInfoDBList).Error
+	err := g.writeRows(ctx, indexInfoDBList, upsertBySource)
 	if err != nil {
 		logger.GetLogger(ctx).Errorf("[Postgres] Batch save failed: %v", err)
 		return err
@@ -247,6 +258,9 @@ func (g *pgRepository) Retrieve(ctx context.Context, params types.RetrieveParams
 func (g *pgRepository) KeywordsRetrieve(ctx context.Context,
 	params types.RetrieveParams,
 ) ([]*types.RetrieveResult, error) {
+	if g.openGauss {
+		return g.ogSearch(ctx, params, false)
+	}
 	logger.GetLogger(ctx).Infof("[Postgres] Keywords retrieval: query=%s, topK=%d", params.Query, params.TopK)
 	scoreFunction, err := g.resolveKeywordScoreFunction(ctx)
 	if err != nil {
@@ -355,6 +369,9 @@ func (g *pgRepository) KeywordsRetrieve(ctx context.Context,
 func (g *pgRepository) VectorRetrieve(ctx context.Context,
 	params types.RetrieveParams,
 ) ([]*types.RetrieveResult, error) {
+	if g.openGauss {
+		return g.ogSearch(ctx, params, true)
+	}
 	logger.GetLogger(ctx).Infof("[Postgres] Vector retrieval: dim=%d, topK=%d, threshold=%.4f",
 		len(params.Embedding), params.TopK, params.Threshold)
 
@@ -706,8 +723,7 @@ func (g *pgRepository) CopyIndices(ctx context.Context,
 
 		// Batch insert target vector index
 		if len(targetVectors) > 0 {
-			if err := g.db.WithContext(ctx).
-				Clauses(clause.OnConflict{DoNothing: true}).Create(targetVectors).Error; err != nil {
+			if err := g.writeRows(ctx, targetVectors, clause.OnConflict{DoNothing: true}); err != nil {
 				logger.GetLogger(ctx).Errorf("[Postgres] Failed to batch create target index: %v", err)
 				return err
 			}

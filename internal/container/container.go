@@ -1057,6 +1057,10 @@ func initDatabase(cfg *config.Config) (*gorm.DB, error) {
 	var err error
 	var migrateDSN string
 	var sqliteDBPath string
+	openGauss := os.Getenv("WEKNORA_OPENGAUSS") == "true"
+	if openGauss && os.Getenv("DB_DRIVER") != database.DialectPostgres {
+		return nil, fmt.Errorf("WEKNORA_OPENGAUSS requires DB_DRIVER=postgres")
+	}
 	switch os.Getenv("DB_DRIVER") {
 	case database.DialectPostgres:
 		sslMode, sslErr := database.ResolvePostgresSSLMode()
@@ -1073,7 +1077,11 @@ func initDatabase(cfg *config.Config) (*gorm.DB, error) {
 			os.Getenv("DB_NAME"),
 			sslMode,
 		)
-		db, err = gorm.Open(postgres.Open(gormDSN), gormCfg)
+		if openGauss {
+			db, err = gorm.Open(postgres.New(postgres.Config{DriverName: "opengauss", DSN: gormDSN}), gormCfg)
+		} else {
+			db, err = gorm.Open(postgres.Open(gormDSN), gormCfg)
+		}
 		if err != nil {
 			if db != nil {
 				_ = database.CloseDB(db)
@@ -1147,7 +1155,13 @@ func initDatabase(cfg *config.Config) (*gorm.DB, error) {
 	// Set AUTO_MIGRATE=false when schemas are managed externally (e.g. initContainer/DBA).
 	// Migration failures abort startup by default so traffic is never served against
 	// a stale or dirty schema; set ALLOW_MIGRATION_FAILURE=true only for emergency recovery.
-	if os.Getenv("AUTO_MIGRATE") != "false" {
+	autoMigrate := os.Getenv("AUTO_MIGRATE") != "false"
+	if openGauss {
+		if err := database.InitOpenGauss(db, autoMigrate); err != nil {
+			_ = database.CloseDB(db)
+			return nil, fmt.Errorf("openGauss initialization: %w", err)
+		}
+	} else if autoMigrate {
 		logger.Infof(context.Background(), "Running database migrations...")
 
 		autoRecover := os.Getenv("AUTO_RECOVER_DIRTY") != "false"
@@ -1180,7 +1194,9 @@ func initDatabase(cfg *config.Config) (*gorm.DB, error) {
 		// we replace that with the actual STORAGE_TYPE from the environment.
 		resolveStorageProviderPending(db)
 		migrateLegacyStorageBackends(db)
+	}
 
+	if autoMigrate {
 		// Post-migration: declarative built-in models from config/builtin_models.yaml (optional).
 		// The loader validates each row's catalog parameters through this hook;
 		// the wiring lives here because internal/types cannot import the catalog.

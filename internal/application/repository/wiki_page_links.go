@@ -40,6 +40,9 @@ func (r *wikiPageRepository) AddInLink(
 	} else {
 		query = query.Where("NOT jsonb_exists("+links+", ?)", sourceSlug)
 		value = gorm.Expr(links+" || jsonb_build_array(CAST(? AS text))", sourceSlug)
+		if dialect.IsOpenGauss(r.db) {
+			value = gorm.Expr(links+" || json_build_array(CAST(? AS text))::jsonb", sourceSlug)
+		}
 	}
 	return query.Updates(map[string]any{"in_links": value, "updated_at": time.Now().UTC()}).Error
 }
